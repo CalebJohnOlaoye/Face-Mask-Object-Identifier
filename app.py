@@ -1,0 +1,329 @@
+"""
+app.py — Streamlit Object Detection Web App
+=============================================
+Usage:
+  streamlit run app.py
+
+Supports image upload, video upload, and live webcam inference.
+"""
+
+import os
+import time
+import tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+import streamlit as st
+from PIL import Image
+
+# ── CONFIG ────────────────────────────────────────────────────────────────────
+DEFAULT_MODEL_PATH = "runs/train/custom_detector/weights/best.pt"
+DEFAULT_CONF       = 0.30
+APP_TITLE          = "🔍 Custom Object Detector"
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# ── Page config ───────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="Object Detector",
+    page_icon="🔍",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── Custom CSS ────────────────────────────────────────────────────────────────
+st.markdown("""
+<style>
+    /* Dark, clean theme */
+    .main { background-color: #0f1117; }
+    .block-container { padding-top: 2rem; }
+
+    /* Metric cards */
+    [data-testid="metric-container"] {
+        background: #1e2130;
+        border: 1px solid #2d3250;
+        border-radius: 10px;
+        padding: 12px 18px;
+    }
+
+    /* Upload box */
+    [data-testid="stFileUploader"] {
+        border: 2px dashed #3d4f7c !important;
+        border-radius: 12px;
+    }
+
+    /* Section headers */
+    h3 { color: #7eb3ff !important; }
+
+    /* Success / info boxes */
+    .stSuccess { border-radius: 8px; }
+    .stInfo    { border-radius: 8px; }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ── Model loading (cached) ────────────────────────────────────────────────────
+@st.cache_resource(show_spinner="Loading model…")
+def load_model(model_path: str):
+    from ultralytics import YOLO
+    return YOLO(model_path)
+
+
+# ── Inference helpers ─────────────────────────────────────────────────────────
+def predict_image(model, image: Image.Image, conf: float):
+    """Run inference on a PIL image. Returns annotated PIL image + Results."""
+    # img_np = np.array(image.convert("RGB"))
+    img_np = cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+    results = model.predict(img_np, conf=conf, verbose=False)
+    annotated_bgr = results[0].plot()
+    annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+    return Image.fromarray(annotated_rgb), results[0]
+
+
+def predict_video(model, video_path: str, conf: float, frame_placeholder, progress_bar):
+    """
+    Process a video file frame-by-frame.
+    Streams annotated frames to `frame_placeholder` and saves output to a temp file.
+    Returns path to the annotated video.
+    """
+    cap = cv2.VideoCapture(video_path)
+    fps       = cap.get(cv2.CAP_PROP_FPS) or 25
+    width     = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height    = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = max(int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
+
+    out_path = tempfile.mktemp(suffix=".mp4")
+    fourcc   = cv2.VideoWriter_fourcc(*"mp4v")
+    writer   = cv2.VideoWriter(out_path, fourcc, fps, (width, height))
+
+    frame_idx = 0
+    while cap.isOpened():
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        results    = model.predict(frame, conf=conf, verbose=False)
+        annotated  = results[0].plot()
+        writer.write(annotated)
+
+        # Live preview (every 3rd frame to reduce Streamlit overhead)
+        if frame_idx % 3 == 0:
+            preview = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
+            frame_placeholder.image(preview, channels="RGB", use_container_width=True)
+
+        progress_bar.progress(min((frame_idx + 1) / total_frames, 1.0))
+        frame_idx += 1
+
+    cap.release()
+    writer.release()
+    return out_path
+
+
+def show_detection_stats(results):
+    """Display a summary of detections below the result image."""
+    boxes = results.boxes
+    if boxes is None or len(boxes) == 0:
+        st.info("No objects detected at the current confidence threshold.")
+        return
+
+    names = results.names
+    detections: dict[str, list[float]] = {}
+    for cls_id, conf in zip(boxes.cls.tolist(), boxes.conf.tolist()):
+        label = names[int(cls_id)]
+        detections.setdefault(label, []).append(conf)
+
+    st.markdown("### 📊 Detection Summary")
+    cols = st.columns(min(len(detections), 4))
+    for col, (label, confs) in zip(cols, detections.items()):
+        avg_conf = sum(confs) / len(confs)
+        col.metric(
+            label=f"🏷️ {label}",
+            value=f"{len(confs)} found",
+            delta=f"avg {avg_conf:.0%} confidence",
+        )
+
+
+# ── Sidebar ───────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.markdown("## ⚙️ Settings")
+    st.divider()
+
+    model_path = st.text_input(
+        "Model weights path",
+        value=DEFAULT_MODEL_PATH,
+        help="Path to best.pt generated by train.py",
+    )
+    conf_threshold = st.slider(
+        "Confidence threshold",
+        min_value=0.01, max_value=1.0,
+        value=DEFAULT_CONF, step=0.01,
+        help="Lower = more detections (more false positives). Higher = fewer but more certain.",
+    )
+    iou_threshold = st.slider(
+        "NMS IoU threshold",
+        min_value=0.1, max_value=1.0,
+        value=0.45, step=0.05,
+        help="Controls overlap suppression. Lower = fewer overlapping boxes.",
+    )
+    input_mode = st.radio(
+        "Input source",
+        ["📷 Image", "🎬 Video", "🌐 Webcam"],
+        label_visibility="collapsed",
+    )
+
+    st.divider()
+    st.markdown("**Model info**")
+    model_info = st.empty()
+
+    st.divider()
+    st.caption("Built with [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics) + Streamlit")
+
+
+# ── Load model ────────────────────────────────────────────────────────────────
+st.title(APP_TITLE)
+
+if not Path(model_path).exists():
+    st.error(
+        f"⚠️ Model not found at **`{model_path}`**\n\n"
+        "Train your model first:\n```bash\npython train.py\n```"
+    )
+    st.stop()
+
+model = load_model(model_path)
+class_list = list(model.names.values())
+
+with model_info:
+    st.success(f"✅ Model loaded  |  {len(class_list)} class(es)")
+    st.code(", ".join(class_list), language=None)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# IMAGE MODE
+# ══════════════════════════════════════════════════════════════════════════════
+if input_mode == "📷 Image":
+    st.markdown("### Upload an image")
+    uploaded_file = st.file_uploader(
+        "Drag and drop or click to browse",
+        type=["jpg", "jpeg", "png", "bmp", "webp", "tiff"],
+        label_visibility="collapsed",
+    )
+
+    if uploaded_file:
+        image = Image.open(uploaded_file).convert("RGB")
+        col_orig, col_result = st.columns(2, gap="medium")
+
+        with col_orig:
+            st.markdown("**Original**")
+            st.image(image, use_container_width=True)
+
+        with col_result:
+            st.markdown("**Detections**")
+            with st.spinner("Running inference…"):
+                t0 = time.perf_counter()
+                result_image, results = predict_image(model, image, conf_threshold)
+                elapsed = time.perf_counter() - t0
+
+            st.image(result_image, use_container_width=True)
+            st.caption(f"⏱️ {elapsed*1000:.0f} ms inference")
+
+            # Download annotated image
+            import io
+            buf = io.BytesIO()
+            result_image.save(buf, format="PNG")
+            st.download_button(
+                "⬇️ Download result",
+                data=buf.getvalue(),
+                file_name="detected.png",
+                mime="image/png",
+            )
+
+        show_detection_stats(results)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# VIDEO MODE
+# ══════════════════════════════════════════════════════════════════════════════
+elif input_mode == "🎬 Video":
+    st.markdown("### Upload a video")
+    uploaded_video = st.file_uploader(
+        "Drag and drop or click to browse",
+        type=["mp4", "avi", "mov", "mkv", "webm"],
+        label_visibility="collapsed",
+    )
+
+    if uploaded_video:
+        # Save to temp file
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
+            tmp.write(uploaded_video.read())
+            tmp_path = tmp.name
+
+        st.info("🎞️ Processing video frame by frame — preview updates live below.")
+        preview_slot   = st.empty()
+        progress_slot  = st.progress(0, text="Processing…")
+
+        out_path = predict_video(
+            model, tmp_path, conf_threshold,
+            preview_slot, progress_slot
+        )
+
+        progress_slot.progress(1.0, text="Done!")
+        st.success("✅ Video processed!")
+
+        with open(out_path, "rb") as f:
+            st.download_button(
+                "⬇️ Download annotated video",
+                data=f.read(),
+                file_name="detected.mp4",
+                mime="video/mp4",
+            )
+
+        os.unlink(tmp_path)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# WEBCAM MODE
+# ══════════════════════════════════════════════════════════════════════════════
+elif input_mode == "🌐 Webcam":
+    st.markdown("### Live Webcam Detection")
+    st.info(
+        "📌 **Note:** Webcam access requires running Streamlit **locally** "
+        "(not on a remote server). The camera feed won't work on cloud deployments like Streamlit Community Cloud."
+    )
+
+    run = st.toggle("▶️ Start webcam", value=False)
+    frame_window = st.empty()
+    stats_slot   = st.empty()
+
+    if run:
+        cap = cv2.VideoCapture(0)
+
+        if not cap.isOpened():
+            st.error("❌ Could not open webcam. Make sure it is connected and not used by another app.")
+        else:
+            stop_button = st.button("⏹ Stop")
+            frame_count = 0
+
+            while not stop_button:
+                ret, frame = cap.read()
+                if not ret:
+                    st.warning("⚠️ Lost webcam feed.")
+                    break
+
+                results   = model.predict(frame, conf=conf_threshold, iou=iou_threshold, verbose=False)
+                annotated = results[0].plot()
+                rgb_frame = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
+                frame_window.image(rgb_frame, channels="RGB", use_container_width=True)
+
+                # Show detection count every 10 frames to avoid flickering
+                if frame_count % 10 == 0:
+                    boxes = results[0].boxes
+                    n_det = len(boxes) if boxes is not None else 0
+                    stats_slot.caption(f"🔎 {n_det} object(s) detected")
+
+                frame_count += 1
+
+            cap.release()
+            frame_window.empty()
+            stats_slot.empty()
+            st.info("Webcam stopped.")
